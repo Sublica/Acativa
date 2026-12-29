@@ -35,7 +35,7 @@ pub enum CommandStatus {
     InDoubt,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunCommand {
     pub id: String,
@@ -69,6 +69,91 @@ pub struct RunCommand {
     pub failure_class: Option<FailureClass>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_code: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for RunCommand {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        // Deserialize directly into the public record with its original defaults.
+        #[derive(Deserialize)]
+        #[serde(remote = "RunCommand", rename_all = "camelCase")]
+        struct Wire {
+            id: String,
+            state_id: String,
+            #[serde(default = "default_state_visit")]
+            state_visit: u64,
+            kind: CommandKind,
+            status: CommandStatus,
+            attempt: u8,
+            attempt_token: String,
+            #[serde(default)]
+            binding_id: Option<String>,
+            #[serde(default)]
+            runtime_id: Option<String>,
+            #[serde(default)]
+            entry: Option<String>,
+            #[serde(default)]
+            item_id: Option<String>,
+            #[serde(default)]
+            session_policy: SessionPolicy,
+            #[serde(default)]
+            binding_ordinal: u8,
+            #[serde(default)]
+            resume_session_id: Option<String>,
+            input_digest: String,
+            #[serde(default)]
+            input: Value,
+            #[serde(default)]
+            output_digest: Option<String>,
+            #[serde(default)]
+            failure_class: Option<FailureClass>,
+            #[serde(default)]
+            failure_code: Option<String>,
+        }
+        let command = Wire::deserialize(deserializer)?;
+        if command.kind == CommandKind::Script
+            && (!command
+                .runtime_id
+                .as_deref()
+                .is_some_and(super::analysis::is_identifier)
+                || !command
+                    .entry
+                    .as_deref()
+                    .is_some_and(super::analysis::valid_script_entry))
+        {
+            return Err(D::Error::custom("invalid script target"));
+        }
+        if command.kind == CommandKind::WorksetItem && command.item_id.is_none() {
+            return Err(D::Error::custom("missing workset item"));
+        }
+        let failure = command.failure_code.is_some();
+        if failure != command.failure_class.is_some()
+            || command
+                .failure_code
+                .as_deref()
+                .is_some_and(|code| validate_failure_code(code).is_err())
+            || (failure
+                && !matches!(
+                    command.status,
+                    CommandStatus::Failed
+                        | CommandStatus::Retryable
+                        | CommandStatus::Cancelled
+                        | CommandStatus::InDoubt
+                ))
+            || (!failure && command.status == CommandStatus::Retryable)
+        {
+            return Err(D::Error::custom("invalid command failure"));
+        }
+        if (command.status == CommandStatus::Succeeded) != command.output_digest.is_some()
+            || command
+                .output_digest
+                .as_deref()
+                .is_some_and(|d| d.trim().is_empty())
+        {
+            return Err(D::Error::custom("invalid command output"));
+        }
+        Ok(command)
+    }
 }
 
 /// One value one writer published into a shared resource.

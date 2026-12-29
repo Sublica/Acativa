@@ -127,7 +127,13 @@ struct ScratchDir {
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        if fs::remove_dir_all(&self.path).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
+            let _stderr_closed = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                b"acativa: scratch cleanup failed\n",
+            )
+            .is_err();
+        }
     }
 }
 
@@ -501,7 +507,7 @@ impl StrategyStore {
                 )
                 .optional()?
                 .flatten()
-                .map(|value| value as u64);
+                .map(u64::try_from).transpose()?;
             if let Some(expected) = expected_revision {
                 ensure!(current.unwrap_or(0) == expected, "strategy_revision_conflict");
             }
@@ -520,11 +526,11 @@ impl StrategyStore {
                     params![
                         revision_digest,
                         slot_id,
-                        ordinal as i64,
+                        i64::from(ordinal),
                         candidate.value_id,
                         candidate.model,
                         candidate.reasoning_effort,
-                        revision as i64
+                        i64::try_from(revision)?
                     ],
                 )?;
                 values.push(BindingValue {
@@ -564,7 +570,8 @@ impl StrategyStore {
                 )
                 .optional()?
                 .flatten()
-                .map(|value| value as u64);
+                .map(u64::try_from)
+                .transpose()?;
             if let Some(expected) = expected_revision {
                 ensure!(
                     current.unwrap_or(0) == expected,
@@ -651,7 +658,7 @@ impl StrategyStore {
                  ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
                 params![
                     revision_digest,
-                    next_revision as i64,
+                    i64::try_from(next_revision)?,
                     definition.summary.semantics_digest,
                     binding_digest,
                     authorization_digest,
@@ -937,7 +944,7 @@ impl StrategyStore {
                     params![
                         revision_digest,
                         binding.slot_id,
-                        binding.ordinal as i64,
+                        i64::from(binding.ordinal),
                         binding.value_id,
                         binding.model,
                         binding.reasoning_effort,
@@ -1478,11 +1485,13 @@ impl StrategyStore {
         validate_opaque_id(claimant, "strategy_claimant_invalid")?;
         ensure!(lease_until_unix_ms > now_ms(), "strategy_lease_invalid");
         self.with_connection(|connection| {
+            let now = now_ms();
+            ensure!(lease_until_unix_ms > now, "strategy_lease_invalid");
             let changed = connection.execute(
                 "UPDATE strategy_commands SET lease_until=?3, updated_at=?4
                  WHERE command_id=?1 AND lease_owner=?2
-                   AND status IN ('claimed', 'running')",
-                params![command_id, claimant, lease_until_unix_ms, now_ms()],
+                   AND status IN ('claimed', 'running') AND lease_until>?4",
+                params![command_id, claimant, lease_until_unix_ms, now],
             )?;
             ensure!(changed == 1, "strategy_lease_lost");
             Ok(())
@@ -1787,7 +1796,7 @@ impl StrategyStore {
                 .query_row(
                     "SELECT COUNT(*) FROM strategy_run_events WHERE run_id=?1",
                     params![run_id],
-                    |row| row.get::<_, i64>(0).map(|value| value as u64),
+                    |row| row.get::<_, u64>(0),
                 )
                 .map_err(Into::into)
         })?;
@@ -2333,11 +2342,11 @@ fn load_bindings(connection: &Connection, revision: &str) -> Result<Vec<BindingV
     let rows = statement.query_map(params![revision], |row| {
         Ok(BindingValue {
             slot_id: row.get(0)?,
-            ordinal: row.get::<_, i64>(1)? as u8,
+            ordinal: row.get::<_, u8>(1)?,
             value_id: row.get(2)?,
             model: row.get(3)?,
             reasoning_effort: row.get(4)?,
-            revision: row.get::<_, i64>(5)? as u64,
+            revision: row.get::<_, u64>(5)?,
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -2357,7 +2366,7 @@ fn load_authorization(
             |row| {
                 Ok(StrategyAuthorization {
                     definition_digest: revision.to_owned(),
-                    revision: row.get::<_, i64>(0)? as u64,
+                    revision: row.get::<_, u64>(0)?,
                     semantics_digest: row.get(1)?,
                     binding_digest: row.get(2)?,
                     authorization_digest: row.get(3)?,
@@ -2587,7 +2596,9 @@ fn authenticate_command_event(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
+    let starting = matches!(event, ReducerEvent::CommandStarted { .. });
     let Some((persisted_token, owner, lease_until)) = lease else {
+        ensure!(!starting, "strategy_lease_lost");
         // A command row the event names but the store never recorded is the
         // reducer's problem: it reports the stale callback itself.
         return Ok(());
@@ -2595,7 +2606,12 @@ fn authenticate_command_event(
     if let Some(token) = attempt_token {
         ensure!(persisted_token == token, "strategy_callback_stale");
     }
-    if let (Some(owner), Some(until)) = (owner, lease_until)
+    if starting {
+        ensure!(
+            matches!((owner.as_deref(),lease_until),(Some(id),Some(until)) if claimant==Some(id) && until>now_ms()),
+            "strategy_lease_lost"
+        );
+    } else if let (Some(owner), Some(until)) = (owner, lease_until)
         && until > now_ms()
     {
         ensure!(claimant == Some(owner.as_str()), "strategy_lease_lost");
@@ -4478,5 +4494,189 @@ mod tests {
             error.to_string().contains("strategy_run_not_found"),
             "the preflight must not swallow a stale run id: {error}"
         );
+    }
+    #[test]
+    fn renewing_an_expired_lease_fails_with_lease_lost() {
+        let store = StrategyStore::open_in_memory().unwrap();
+        let revision = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        store
+            .register_definition(revision, revision, &workflow(), 1, 1)
+            .unwrap();
+        store
+            .update_binding(revision, "worker", "agent:test", "", "", None)
+            .unwrap();
+        let preview = store.authorization_preview(revision).unwrap();
+        store
+            .grant_authorization(revision, &preview.authorization_digest)
+            .unwrap();
+        let run = store
+            .start_run(revision, json!({}), "expired-renewal-fence", None, None)
+            .unwrap();
+        let claimed = store
+            .claim_next_command(&run.run_id, "claimant", now_ms() + 60_000)
+            .unwrap()
+            .unwrap();
+        let original = serde_json::to_value(&claimed).unwrap();
+        assert_eq!(
+            serde_json::from_value::<RunCommand>(original.clone()).unwrap(),
+            claimed
+        );
+        for patch in [
+            json!({"outputDigest":"uncommitted"}),
+            json!({"failureCode":"timeout"}),
+            json!({"kind":"script","runtimeId":"","entry":"invalid"}),
+        ] {
+            let mut bad = original.clone();
+            bad.as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            assert!(serde_json::from_value::<RunCommand>(bad).is_err());
+        }
+        let expired_at = now_ms() - 1;
+        store
+            .with_connection(|connection| {
+                connection.execute(
+                    "UPDATE strategy_commands SET lease_until=?2 WHERE command_id=?1",
+                    rusqlite::params![claimed.id, expired_at],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let err = store
+            .renew_command_lease(&claimed.id, "claimant", now_ms() + 120_000)
+            .unwrap_err();
+        assert_eq!(err.to_string(), "strategy_lease_lost");
+        let stored_lease: i64 = store
+            .with_connection(|connection| {
+                Ok(connection.query_row(
+                    "SELECT lease_until FROM strategy_commands WHERE command_id=?1",
+                    rusqlite::params![claimed.id],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(stored_lease, expired_at);
+    }
+    #[test]
+    fn starting_an_expired_claim_fails_with_lease_lost() {
+        let store = StrategyStore::open_in_memory().unwrap();
+        let revision = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        store
+            .register_definition(revision, revision, &workflow(), 1, 1)
+            .unwrap();
+        store
+            .update_binding(revision, "worker", "agent:test", "", "", None)
+            .unwrap();
+        let preview = store.authorization_preview(revision).unwrap();
+        store
+            .grant_authorization(revision, &preview.authorization_digest)
+            .unwrap();
+        let run = store
+            .start_run(revision, json!({}), "expired-start-fence", None, None)
+            .unwrap();
+        let claimed = store
+            .claim_next_command(&run.run_id, "claimant", now_ms() + 60_000)
+            .unwrap()
+            .unwrap();
+        store
+            .with_connection(|connection| {
+                connection.execute(
+                    "UPDATE strategy_commands SET lease_until=?2 WHERE command_id=?1",
+                    rusqlite::params![claimed.id, now_ms() - 1],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let err = store
+            .apply_owned_event(
+                &run.run_id,
+                "claimant",
+                ReducerEvent::CommandStarted {
+                    command_id: claimed.id.clone(),
+                    attempt_token: claimed.attempt_token.clone(),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.to_string(), "strategy_lease_lost");
+        let snapshot = store.run(&run.run_id).unwrap();
+        assert_eq!(
+            snapshot.commands[&claimed.id].status,
+            CommandStatus::Claimed
+        );
+    }
+    #[test]
+    fn missing_command_row_on_start_is_rejected_without_advancing_state() {
+        let store = StrategyStore::open_in_memory().unwrap();
+        let revision = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        store
+            .register_definition(revision, revision, &workflow(), 1, 1)
+            .unwrap();
+        store
+            .update_binding(revision, "worker", "agent:test", "", "", None)
+            .unwrap();
+        let preview = store.authorization_preview(revision).unwrap();
+        store
+            .grant_authorization(revision, &preview.authorization_digest)
+            .unwrap();
+        let run = store
+            .start_run(revision, json!({}), "missing-row-start", None, None)
+            .unwrap();
+        let claimed = store
+            .claim_next_command(&run.run_id, "claimant", now_ms() + 60_000)
+            .unwrap()
+            .unwrap();
+        let connection = Connection::open(store.db_path()).unwrap();
+        connection
+            .execute(
+                "DELETE FROM strategy_commands WHERE command_id=?1",
+                params![claimed.id],
+            )
+            .unwrap();
+        let events_before: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM strategy_run_events WHERE run_id=?1",
+                params![run.run_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let snapshot_before: String = connection
+            .query_row(
+                "SELECT snapshot_json FROM strategy_runs WHERE run_id=?1",
+                params![run.run_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        let err = store
+            .apply_owned_event(
+                &run.run_id,
+                "claimant",
+                ReducerEvent::CommandStarted {
+                    command_id: claimed.id.clone(),
+                    attempt_token: claimed.attempt_token.clone(),
+                },
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string() == "strategy_lease_lost",
+            "expected LeaseLost, got {err:?}"
+        );
+
+        let events_after: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM strategy_run_events WHERE run_id=?1",
+                params![run.run_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let snapshot_after: String = connection
+            .query_row(
+                "SELECT snapshot_json FROM strategy_runs WHERE run_id=?1",
+                params![run.run_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(events_after, events_before);
+        assert_eq!(snapshot_after, snapshot_before);
     }
 }

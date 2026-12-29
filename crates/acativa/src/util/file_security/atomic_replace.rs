@@ -66,7 +66,7 @@ fn atomic_write_private_text_with_policy(
         Ok(())
     })();
     if write_result.is_err() {
-        let _ = fs::remove_file(&tmp);
+        cleanup_stage(&tmp);
     }
     write_result
 }
@@ -295,7 +295,7 @@ impl Drop for AtomicPrivateFile {
         if !self.committed {
             // Last resort for panics only; every normal path removes the temporary file
             // with a checked outcome before returning.
-            let _ = fs::remove_file(&self.temp);
+            cleanup_stage(&self.temp);
         }
     }
 }
@@ -350,7 +350,7 @@ fn copy_cross_device_then_atomic_replace(tmp: &Path, path: &Path) -> Result<()> 
         Ok(())
     })();
     if result.is_err() {
-        let _ = fs::remove_file(&stage);
+        cleanup_stage(&stage);
     }
     result
 }
@@ -370,4 +370,12 @@ fn sibling_temp_path(path: &Path) -> PathBuf {
         std::process::id(),
         stamp
     ))
+}
+
+fn cleanup_stage(path: &std::path::Path) {
+    if fs::remove_file(path).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
+        let _stderr_closed =
+            std::io::Write::write_all(&mut std::io::stderr(), b"acativa: staging cleanup failed\n")
+                .is_err();
+    }
 }

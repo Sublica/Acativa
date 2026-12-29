@@ -675,7 +675,8 @@ fn recovery_preserves_held_claims_and_fences_only_expired_attempts() {
     restarted.refuse(
         "event",
         event_payload(run_id, "first-owner", started_event(&old)),
-        Some("strategy_callback_conflict"),
+        // The expired lease is rejected before the reducer sees the stale start.
+        Some("strategy_lease_lost"),
     );
     let reclaimed = restarted
         .claim(run_id, "second-owner")

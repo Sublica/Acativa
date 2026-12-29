@@ -470,25 +470,25 @@ impl std::error::Error for AdmissionConflict {}
 /// Every storage-layer failure maps to `Storage`: an admission decided on a
 /// failed read would be a fail-open gate.
 impl From<anyhow::Error> for AdmissionConflict {
-    fn from(error: anyhow::Error) -> Self {
+    fn from(_error: anyhow::Error) -> Self {
         Self::Storage {
-            reason: error.to_string(),
+            reason: "control storage failed".into(),
         }
     }
 }
 
 impl From<rusqlite::Error> for AdmissionConflict {
-    fn from(error: rusqlite::Error) -> Self {
+    fn from(_error: rusqlite::Error) -> Self {
         Self::Storage {
-            reason: error.to_string(),
+            reason: "control database failed".into(),
         }
     }
 }
 
 impl From<serde_json::Error> for AdmissionConflict {
-    fn from(error: serde_json::Error) -> Self {
+    fn from(_error: serde_json::Error) -> Self {
         Self::Storage {
-            reason: error.to_string(),
+            reason: "control payload invalid".into(),
         }
     }
 }
@@ -945,8 +945,12 @@ impl ControlledStore for InMemoryControlledStore {
             });
         }
 
-        receipt.admitted_sequence = self.next_sequence;
-        self.next_sequence += 1;
+        let next = self
+            .next_sequence
+            .checked_add(1)
+            .ok_or_else(|| AdmissionConflict::Storage {
+                reason: "sequence overflow".into(),
+            })?;
 
         // Persist the admitted control revision so a competing exclusive
         // control based on the previous revision conflicts; the expected
@@ -968,13 +972,20 @@ impl ControlledStore for InMemoryControlledStore {
                     reason: "competing exclusive control revision conflict".to_string(),
                 });
             }
-            receipt.control_revision = persisted + 1;
+            receipt.control_revision =
+                persisted
+                    .checked_add(1)
+                    .ok_or_else(|| AdmissionConflict::Storage {
+                        reason: "control revision overflow".into(),
+                    })?;
             self.node_control_revisions.insert(
                 (receipt.graph_id.clone(), node.clone()),
                 receipt.control_revision,
             );
         }
 
+        receipt.admitted_sequence = self.next_sequence;
+        self.next_sequence = next;
         match &receipt.operation {
             // Record stop-requested at the admitted scope. Invocation-scoped
             // stops use a node/invocation key so sibling invocations of the

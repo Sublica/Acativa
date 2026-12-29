@@ -364,10 +364,12 @@ fn component_cstring(name: &std::ffi::OsStr) -> Result<std::ffi::CString> {
 }
 
 #[cfg(unix)]
+#[allow(unsafe_code)]
 fn open_or_create_directory_at(parent: &fs::File, name: &std::ffi::OsStr) -> Result<fs::File> {
     let name = component_cstring(name)?;
     let flags =
         nix::libc::O_RDONLY | nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC;
+    // SAFETY: The parent File and NUL-terminated name remain alive for the entire call.
     let mut fd = unsafe { nix::libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
     if fd < 0 {
         let error = std::io::Error::last_os_error();
@@ -376,6 +378,7 @@ fn open_or_create_directory_at(parent: &fs::File, name: &std::ffi::OsStr) -> Res
                 "archive destination ancestor is not a no-follow directory"
             ));
         }
+        // SAFETY: The parent File and NUL-terminated name remain alive for the entire call.
         let created = unsafe { nix::libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) };
         if created != 0 {
             let create_error = std::io::Error::last_os_error();
@@ -385,6 +388,7 @@ fn open_or_create_directory_at(parent: &fs::File, name: &std::ffi::OsStr) -> Res
                 ));
             }
         }
+        // SAFETY: The parent File and NUL-terminated name remain alive for the entire call.
         fd = unsafe { nix::libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
     }
     if fd < 0 {
@@ -392,10 +396,12 @@ fn open_or_create_directory_at(parent: &fs::File, name: &std::ffi::OsStr) -> Res
             "archive destination ancestor changed during extraction"
         ));
     }
+    // SAFETY: The newly opened nonnegative descriptor has no other owner.
     Ok(unsafe { fs::File::from_raw_fd(fd) })
 }
 
 #[cfg(unix)]
+#[allow(unsafe_code)]
 fn create_file_at(parent: &fs::File, name: &std::ffi::OsStr) -> Result<fs::File> {
     let name = component_cstring(name)?;
     let flags = nix::libc::O_WRONLY
@@ -403,12 +409,14 @@ fn create_file_at(parent: &fs::File, name: &std::ffi::OsStr) -> Result<fs::File>
         | nix::libc::O_EXCL
         | nix::libc::O_NOFOLLOW
         | nix::libc::O_CLOEXEC;
+    // SAFETY: The parent File and NUL-terminated name remain alive for the entire call.
     let fd = unsafe { nix::libc::openat(parent.as_raw_fd(), name.as_ptr(), flags, 0o600) };
     if fd < 0 {
         return Err(anyhow!(
             "archive output must be a new regular file below the extraction root"
         ));
     }
+    // SAFETY: The newly opened nonnegative descriptor has no other owner.
     Ok(unsafe { fs::File::from_raw_fd(fd) })
 }
 

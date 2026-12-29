@@ -2119,7 +2119,7 @@ fn numeric_error(
     push(diagnostics, value);
 }
 
-fn is_identifier(value: &str) -> bool {
+pub(super) fn is_identifier(value: &str) -> bool {
     let mut characters = value.chars();
     characters
         .next()
@@ -2139,7 +2139,7 @@ fn valid_text(value: &str, maximum: usize) -> bool {
         && !value.chars().any(char::is_control)
 }
 
-fn valid_script_entry(value: &str) -> bool {
+pub(super) fn valid_script_entry(value: &str) -> bool {
     value.starts_with("scripts/")
         && value.len() <= 240
         && !value.contains('\\')

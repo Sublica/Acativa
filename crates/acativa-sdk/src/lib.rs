@@ -91,13 +91,13 @@ impl Kernel {
         })()
         .is_some();
         if !write_ok {
-            let _ = self.release.call(&mut self.store, in_ptr);
+            self.release.call(&mut self.store, in_ptr)?;
             return Err(Error::Buffer);
         }
         let packed = match self.call.call(&mut self.store, (in_ptr, len)) {
             Ok(packed) => packed,
             Err(error) => {
-                let _ = self.release.call(&mut self.store, in_ptr);
+                self.release.call(&mut self.store, in_ptr)?;
                 return Err(error.into());
             }
         };

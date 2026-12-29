@@ -80,7 +80,7 @@ impl DurableSubscriptionStore {
                     scope_json,
                     predicate_json,
                     activation_json,
-                    subscription.durable_cursor as i64,
+                    i64::try_from(subscription.durable_cursor)?,
                     i64::from(subscription.is_control),
                     i64::from(subscription.active),
                     unix_ms(),
@@ -135,7 +135,11 @@ impl DurableSubscriptionStore {
             Ok(connection.execute(
                 "UPDATE workflow_subscriptions SET durable_cursor=MAX(durable_cursor, ?2)
                  WHERE subscription_id=?1",
-                params![subscription_id, new_cursor as i64],
+                params![
+                    subscription_id,
+                    i64::try_from(new_cursor)
+                        .map_err(|_| anyhow!("workflow_subscription_cursor_invalid"))?
+                ],
             )? == 1)
         })
     }
@@ -206,7 +210,7 @@ fn decode_subscription(row: SubscriptionRow) -> Result<Subscription> {
             .map_err(|_| anyhow!("workflow_subscription_predicate_invalid"))?,
         activation_rule: serde_json::from_str::<ActivationRule>(&row.4)
             .map_err(|_| anyhow!("workflow_subscription_activation_invalid"))?,
-        durable_cursor: row.5.max(0) as u64,
+        durable_cursor: u64::try_from(row.5)?,
         is_control: row.6 != 0,
         active: row.7 != 0,
     })
@@ -225,6 +229,12 @@ mod tests {
     use std::fs;
     use uuid::Uuid;
 
+    #[test]
+    fn subscriptions_reject_unsigned_overflow() {
+        let store = StrategyStore::open_in_memory().unwrap();
+        let subscriptions = DurableSubscriptionStore::from_store(store);
+        assert!(subscriptions.advance_cursor("test", u64::MAX).is_err());
+    }
     #[test]
     fn subscriptions_persist_predicates_and_advance_cursor_monotonically() {
         let root =

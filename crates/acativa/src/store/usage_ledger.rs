@@ -483,11 +483,14 @@ pub fn record_graph_command(params: &Value) -> LedgerResult<Value> {
     let membership_id = optional_id(params, "membershipId")?;
     let kind = command_kind(required_text(params, "kind")?)?;
     let status = command_status(required_text(params, "status")?)?;
-    let attempt = params
-        .get("attempt")
-        .and_then(Value::as_u64)
-        .filter(|value| *value <= u8::MAX as u64)
-        .unwrap_or(0);
+    // Older writers omitted the attempt. Only absence implies the initial value.
+    let attempt = match params.get("attempt") {
+        None => 0,
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .ok_or_else(|| LedgerError::invalid("usage_ledger_attempt_invalid"))?,
+    };
     let agent_id = optional_id(params, "agentId")?;
     let model = optional_label(params, "model")?;
     let usage = CheckedUsage::from_value(params.get("usage"))?;
@@ -576,8 +579,13 @@ pub fn record_graph_command(params: &Value) -> LedgerResult<Value> {
     // resolves it. Settling by command id alone would miss a reservation made
     // under a distinct invocation id and leave budget permanently held.
     let explicit_invocation = optional_id(params, "invocationId")?;
+    validate_reservation_states(&transaction, Some(&command_id), None)?;
     let invocation_id = match explicit_invocation {
-        Some(invocation_id) => Some(invocation_id),
+        Some(invocation_id) => {
+            // History may have been pruned, but a corrupt record must block commit.
+            load_reservation(&transaction, &invocation_id)?;
+            Some(invocation_id)
+        }
         None => transaction
             .query_row(
                 "SELECT invocation_id FROM graph_usage_reservations
@@ -1389,10 +1397,32 @@ fn load_or_update_budget_pool(
     })
 }
 
+fn validate_reservation_states(
+    connection: &Connection,
+    command: Option<&str>,
+    budget: Option<&str>,
+) -> LedgerResult<()> {
+    let invalid: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM graph_usage_reservations
+          WHERE (?1 IS NULL OR command_id=?1) AND (?2 IS NULL OR budget_id=?2)
+            AND (state IS NULL OR state NOT IN ('reserved','unknown','settled','released')
+                 OR typeof(reserved_tokens)!='integer' OR reserved_tokens<0))",
+            params![command, budget],
+            |row| row.get(0),
+        )
+        .map_err(|_| LedgerError::storage())?;
+    if invalid {
+        return Err(LedgerError::invalid("usage_ledger_state_invalid"));
+    }
+    Ok(())
+}
+
 fn active_reservation_stats(
     connection: &Connection,
     budget_id: &str,
 ) -> LedgerResult<ActiveReservationStats> {
+    validate_reservation_states(connection, None, Some(budget_id))?;
     connection
         .query_row(
             "SELECT COALESCE(SUM(reserved_tokens),0),
@@ -1803,6 +1833,12 @@ fn raw_reservation_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawRese
 }
 
 fn decode_reservation(raw: RawReservationRow) -> LedgerResult<ReservationRow> {
+    if !matches!(
+        raw.state.as_str(),
+        "reserved" | "unknown" | "settled" | "released"
+    ) {
+        return Err(LedgerError::invalid("usage_ledger_state_invalid"));
+    }
     let estimate_accuracy = stored_accuracy(&raw.estimate_accuracy)?;
     let estimated_tokens = from_sqlite_u64(raw.estimated_tokens)?;
     let reserved_tokens = u64::try_from(raw.reserved_tokens)
@@ -1905,6 +1941,7 @@ pub fn pending_graph_obligations(
     if exists == 0 {
         return Ok(Vec::new());
     }
+    validate_reservation_states(connection, None, None)?;
     let mut statement = connection
         .prepare(
             "SELECT DISTINCT COALESCE(run_id,invocation_id),state
@@ -3055,5 +3092,164 @@ mod tests {
         assert_eq!(reservations.len(), 1);
         assert_eq!(reservations[0]["invocationId"], "invocation:2");
         let _ = fs::remove_dir_all(root);
+    }
+    #[test]
+    fn corrupt_reservation_state_fails_closed_in_settlement_and_pending_report() {
+        let root = root();
+        begin_graph_run(&begin(&root)).unwrap();
+        reserve_graph_command(&json!({
+            "stateRoot": root.to_string_lossy(),
+            "budgetId": "pool:corrupt",
+            "invocationId": "invocation:corrupt",
+            "runId": "run:one",
+            "commandId": "command:corrupt",
+            "budget": {"limitTokens": 20, "usedTokens": 0},
+            "estimate": {"totalTokens": 6, "accuracy": "estimated"}
+        }))
+        .unwrap();
+        let ledger = open_ledger(&json!({
+            "stateRoot": root.to_string_lossy()
+        }))
+        .unwrap();
+        let conn = ledger.connection;
+        conn.execute(
+            "UPDATE graph_usage_reservations SET state='corrupt_state'
+         WHERE invocation_id='invocation:corrupt'",
+            [],
+        )
+        .unwrap();
+
+        let err = pending_graph_obligations(&conn).unwrap_err();
+        assert_eq!(err.code, "usage_ledger_state_invalid");
+        drop(conn);
+
+        let err = record_graph_command(&json!({
+            "stateRoot": root.to_string_lossy(),
+            "runId": "run:one",
+            "commandId": "command:corrupt",
+            "stateId": "state:actor",
+            "kind": "actor",
+            "status": "succeeded",
+            "attempt": 0,
+            "usage": {"promptTokens": 5, "totalTokens": 5, "accuracy": "exact"}
+        }))
+        .unwrap_err();
+        assert_eq!(err.code, "usage_ledger_state_invalid");
+        let ledger = open_ledger(&json!({
+            "stateRoot": root.to_string_lossy()
+        }))
+        .unwrap();
+        let count: i64 = ledger
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM graph_commands WHERE command_id='command:corrupt'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn explicit_invocation_validates_corrupt_state_before_commit_and_allows_missing_history() {
+        let root = root();
+        begin_graph_run(&begin(&root)).unwrap();
+        reserve_graph_command(&json!({
+            "stateRoot": root.to_string_lossy(),
+            "budgetId": "pool:explicit-corrupt",
+            "invocationId": "invocation:explicit-corrupt",
+            "runId": "run:one",
+            "commandId": "command:explicit-corrupt",
+            "budget": {"limitTokens": 20, "usedTokens": 0},
+            "estimate": {"totalTokens": 6, "accuracy": "estimated"}
+        }))
+        .unwrap();
+        let ledger = open_ledger(&json!({
+            "stateRoot": root.to_string_lossy()
+        }))
+        .unwrap();
+        ledger
+            .connection
+            .execute(
+                "UPDATE graph_usage_reservations SET state='corrupt_state'
+             WHERE invocation_id='invocation:explicit-corrupt'",
+                [],
+            )
+            .unwrap();
+        drop(ledger);
+
+        for status in ["running", "succeeded"] {
+            let err = record_graph_command(&json!({
+                "stateRoot": root.to_string_lossy(),
+                "runId": "run:one",
+                "commandId": "command:explicit-corrupt",
+                "invocationId": "invocation:explicit-corrupt",
+                "stateId": "state:actor",
+                "kind": "actor",
+                "status": status,
+                "attempt": 0,
+                "usage": {"promptTokens": 5, "totalTokens": 5, "accuracy": "exact"}
+            }))
+            .unwrap_err();
+            assert_eq!(err.code, "usage_ledger_state_invalid");
+        }
+
+        let ledger = open_ledger(&json!({
+            "stateRoot": root.to_string_lossy()
+        }))
+        .unwrap();
+        let count: i64 = ledger
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM graph_commands WHERE command_id='command:explicit-corrupt'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+        drop(ledger);
+
+        record_graph_command(&json!({
+            "stateRoot": root.to_string_lossy(),
+            "runId": "run:one",
+            "commandId": "command:historical",
+            "invocationId": "invocation:missing-history",
+            "stateId": "state:actor",
+            "kind": "actor",
+            "status": "succeeded",
+            "attempt": 0,
+            "usage": {"promptTokens": 3, "totalTokens": 3, "accuracy": "exact"}
+        }))
+        .unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn omitted_attempt_is_compatible_but_invalid_attempts_are_rejected() {
+        let root = root();
+        begin_graph_run(&begin(&root)).unwrap();
+        record_graph_command(&json!({
+            "stateRoot": root.to_string_lossy(),
+            "runId": "run:one",
+            "commandId": "command:missing-attempt",
+            "stateId": "state:actor",
+            "kind": "actor",
+            "status": "succeeded",
+        }))
+        .unwrap();
+
+        for attempt in [json!(-1), json!("1"), json!(256), json!(null), json!(1.5)] {
+            let err = record_graph_command(&json!({
+                "stateRoot": root.to_string_lossy(),
+                "runId": "run:one",
+                "commandId": "command:bad-attempt",
+                "stateId": "state:actor",
+                "kind": "actor",
+                "status": "succeeded",
+                "attempt": attempt,
+            }))
+            .unwrap_err();
+            assert_eq!(err.code, "usage_ledger_attempt_invalid");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }

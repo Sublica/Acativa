@@ -104,7 +104,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            let _ = io::stderr().lock().write_all(message.as_bytes());
+            let _stderr_closed = io::stderr().lock().write_all(message.as_bytes()).is_err();
             ExitCode::FAILURE
         }
     }

@@ -259,7 +259,9 @@ static HOST_PORTS: OnceLock<HostPorts> = OnceLock::new();
 /// one is ignored, so a host that composes the same answers twice stays one
 /// composition.
 pub fn install_host_ports(ports: HostPorts) {
-    let _ = HOST_PORTS.set(ports);
+    if HOST_PORTS.set(ports).is_err() {
+        eprintln!("acativa: host ports already installed");
+    }
 }
 
 /// The installed composition, or the refusing default.

@@ -153,7 +153,8 @@ impl DurableQueue {
                         |row| row.get(0),
                     )
                     .map_err(QueueStoreError::storage)?;
-                let quantum = control_quantum.max(1) as i64;
+                let quantum =
+                    i64::try_from(control_quantum.max(1)).map_err(QueueStoreError::storage)?;
                 let channel = if control_pending > 0 && (data_pending == 0 || streak < quantum) {
                     ChannelKind::Control
                 } else {
@@ -179,7 +180,11 @@ impl DurableQueue {
                     .execute(
                         "UPDATE workflow_queue SET status='claimed', claimant=?2, lease_until=?3
                          WHERE cursor=?1 AND status='pending'",
-                        params![item.cursor as i64, claimant, lease_until_unix_ms],
+                        params![
+                            i64::try_from(item.cursor).map_err(QueueStoreError::storage)?,
+                            claimant,
+                            lease_until_unix_ms
+                        ],
                     )
                     .map_err(QueueStoreError::storage)?;
                 if changed != 1 {
@@ -217,7 +222,10 @@ impl DurableQueue {
                     .execute(
                         "DELETE FROM workflow_queue
                          WHERE cursor=?1 AND status='claimed' AND claimant=?2",
-                        params![cursor as i64, claimant],
+                        params![
+                            i64::try_from(cursor).map_err(QueueStoreError::storage)?,
+                            claimant
+                        ],
                     )
                     .map_err(QueueStoreError::storage)?;
                 if changed != 1 {
@@ -234,7 +242,7 @@ impl DurableQueue {
                     .execute(
                         "UPDATE workflow_queue SET status='pending', claimant=NULL, lease_until=NULL
                          WHERE cursor=?1 AND status='claimed' AND claimant=?2",
-                        params![cursor as i64, claimant],
+                        params![i64::try_from(cursor).map_err(QueueStoreError::storage)?, claimant],
                     )
                     .map_err(QueueStoreError::storage)?;
                 if changed != 1 {
@@ -271,7 +279,7 @@ impl DurableQueue {
                 "SELECT channel, payload_json, cursor, item_id, payload_bytes, enqueued_at
                  FROM workflow_queue WHERE cursor>=?1 ORDER BY cursor ASC",
             )?;
-            let rows = statement.query_map(params![from_cursor as i64], queue_item_row)?;
+            let rows = statement.query_map(params![i64::try_from(from_cursor)?], queue_item_row)?;
             rows.map(|row| row.map_err(Into::into).and_then(row_to_item))
                 .collect()
         })
@@ -300,11 +308,11 @@ impl DurableQueue {
                 |row| row.get(0),
             )?;
             Ok(DurableQueueStats {
-                pending_control: control_entries.max(0) as usize,
-                pending_data: data_entries.max(0) as usize,
-                active_control_bytes: control_bytes.max(0) as usize,
-                active_data_bytes: data_bytes.max(0) as usize,
-                next_cursor: next_cursor.max(0) as u64,
+                pending_control: usize::try_from(control_entries)?,
+                pending_data: usize::try_from(data_entries)?,
+                active_control_bytes: usize::try_from(control_bytes)?,
+                active_data_bytes: usize::try_from(data_bytes)?,
+                next_cursor: u64::try_from(next_cursor)?,
             })
         })
     }
@@ -352,13 +360,17 @@ pub(crate) fn enqueue_in_transaction(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(QueueStoreError::storage)?;
-    if entries as usize + 1 > bounds.max_entries
-        || bytes as usize + payload_bytes > bounds.max_bytes
+    let entries = usize::try_from(entries).map_err(QueueStoreError::storage)?;
+    let bytes = usize::try_from(bytes).map_err(QueueStoreError::storage)?;
+    if entries >= bounds.max_entries
+        || bytes
+            .checked_add(payload_bytes)
+            .is_none_or(|sum| sum > bounds.max_bytes)
     {
         return Err(QueueStoreError::Capacity(QueueCapacityExceeded {
             channel,
-            current_entries: entries.max(0) as usize,
-            current_bytes: bytes.max(0) as usize,
+            current_entries: entries,
+            current_bytes: bytes,
             limit_entries: bounds.max_entries,
             limit_bytes: bounds.max_bytes,
         }));
@@ -374,7 +386,7 @@ pub(crate) fn enqueue_in_transaction(
                 channel_wire(channel),
                 item_id,
                 content_json,
-                payload_bytes as i64,
+                i64::try_from(payload_bytes).map_err(QueueStoreError::storage)?,
                 timestamp_unix_ms,
             ],
         )
@@ -464,9 +476,9 @@ fn row_to_item(row: QueueRow) -> Result<QueuedItem> {
     Ok(QueuedItem {
         channel: parse_channel(&row.0)?,
         content: serde_json::from_str(&row.1)?,
-        cursor: row.2.max(0) as u64,
+        cursor: u64::try_from(row.2)?,
         item_id: row.3,
-        payload_bytes: row.4.max(0) as usize,
+        payload_bytes: usize::try_from(row.4)?,
         enqueued_at_unix_ms: row.5,
     })
 }
@@ -556,5 +568,13 @@ mod tests {
         drop(queue);
         drop(store);
         let _ = fs::remove_dir_all(root);
+    }
+    #[test]
+    fn cursors_outside_sqlite_range_fail() {
+        let store = StrategyStore::open_in_memory().unwrap();
+        let q = store.durable_queue();
+        assert!(q.replay_from_cursor(u64::MAX).is_err());
+        assert!(q.acknowledge(u64::MAX, "worker").is_err());
+        assert!(q.release(u64::MAX, "worker").is_err());
     }
 }

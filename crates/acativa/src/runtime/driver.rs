@@ -49,6 +49,18 @@ pub struct ResultReentry {
     pub outcome: NodeExecutionOutcome,
 }
 
+fn control_operation_kind(operation: &ControlOperation) -> &'static str {
+    match operation {
+        ControlOperation::SubmitTask { .. } => "submit-task",
+        ControlOperation::Steer { .. } => "steer",
+        ControlOperation::Pause { .. } => "pause",
+        ControlOperation::Resume { .. } => "resume",
+        ControlOperation::Stop { .. } => "stop",
+        ControlOperation::CallbackDecision { .. } => "callback-decision",
+        ControlOperation::StructuralProposal { .. } => "structural-proposal",
+    }
+}
+
 /// Report for an individual recipient's effect dispatch.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -387,10 +399,15 @@ impl ContinuousNodeDriver {
 
         // 1. Process one queued item if available
         if let Some(item) = self.queue.dequeue() {
-            outcome.items_dispatched += 1;
-            self.durable_cursor = self.durable_cursor.max(item.cursor);
-
-            if let Ok(payload) = serde_json::from_value::<AdmittedMessagePayload>(item.content) {
+            let payload =
+                serde_json::from_value::<AdmittedMessagePayload>(item.content).map_err(|_| {
+                    DriverError::NodeExecution(NodeExecutionError::AdapterError(
+                        crate::runtime::adapter::AdapterError::BackendError(
+                            "invalid_payload_schema".into(),
+                        ),
+                    ))
+                })?;
+            {
                 if payload.graph_id != self.graph_id {
                     return Err(DriverError::GraphMismatch {
                         expected: self.graph_id.clone(),
@@ -403,9 +420,11 @@ impl ContinuousNodeDriver {
                     return Err(DriverError::ScopeAdmissionBarrierActive);
                 }
 
+                outcome.items_dispatched += 1;
+                self.durable_cursor = self.durable_cursor.max(item.cursor);
                 self.refresh_recipient_index(&payload.targets);
                 let validations = payload.targets.validate_before_effect(&self.index);
-                let op_str = format!("{:?}", payload.operation);
+                let op_str = control_operation_kind(&payload.operation).to_owned();
 
                 for (recipient, status) in validations {
                     outcome.effects_attempted += 1;
@@ -657,7 +676,7 @@ impl ContinuousNodeDriver {
                         && let Some(facade) = self.nodes.get_mut(&reentry.node_id)
                         && facade.lifecycle_state == NodeLifecycleState::Paused
                     {
-                        let _ = facade.resume();
+                        facade.resume()?;
                         let updated_meta = facade.metadata();
                         self.index.register_or_update(updated_meta);
                     }
@@ -1401,5 +1420,60 @@ mod tests {
         // The auto-resume rule triggered on Paused, resuming the node to Ready!
         let node = driver.get_node("node-paused").unwrap();
         assert_eq!(node.lifecycle_state, NodeLifecycleState::Ready);
+    }
+    #[test]
+    fn malformed_payload_returns_error_without_advancing_cursor_or_count() {
+        let mut driver =
+            ContinuousNodeDriver::new("graph-1", test_queue(), SubscriptionRegistry::new());
+        let secret = "secret-malformed-field-sentinel";
+        let cursor = driver
+            .queue
+            .enqueue(
+                ChannelKind::Data,
+                "bad-item",
+                json!({secret: "an admitted payload"}),
+                1,
+            )
+            .unwrap();
+        assert_eq!(cursor, 1);
+        let err = driver.drive_step().unwrap_err();
+        assert!(err.to_string().contains("invalid_payload_schema"));
+        assert!(!format!("{err:?}").contains(secret));
+        assert_eq!(driver.durable_cursor, 0);
+    }
+    #[test]
+    fn dispatched_report_redacts_control_operation_payload() {
+        let mut driver =
+            ContinuousNodeDriver::new("graph-1", test_queue(), SubscriptionRegistry::new());
+        let adapter = Arc::new(SyntheticCapabilityAdapter::new("adapt-1"));
+        driver.register_node(NodeFacade::new(
+            "node-1", "graph-1", 1, "worker", adapter, None, None,
+        ));
+        let secret = "top-secret-prompt-sentinel";
+        let payload = AdmittedMessagePayload {
+            source_principal_id: "principal-1".into(),
+            graph_id: "graph-1".into(),
+            operation: ControlOperation::SubmitTask {
+                input: json!({"prompt": secret}),
+            },
+            targets: FrozenTargets {
+                frozen_at_cursor: 1,
+                mode: DeliveryMode::DispatchOne,
+                recipients: vec![FrozenTargetRecipient {
+                    delivery_id: "del-1".into(),
+                    node_id: "node-1".into(),
+                    generation: 1,
+                    admitted_state: NodeLifecycleState::Ready,
+                }],
+            },
+        };
+        driver
+            .enqueue_admitted(ChannelKind::Data, "item-1", payload, 1)
+            .unwrap();
+        let outcome = driver.drive_step().unwrap();
+        assert_eq!(outcome.items_dispatched, 1);
+        assert_eq!(outcome.reports.len(), 1);
+        assert_eq!(outcome.reports[0].operation, "submit-task");
+        assert!(!outcome.reports[0].operation.contains(secret));
     }
 }

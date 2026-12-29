@@ -41,8 +41,12 @@ fn wait_for_private_lock_marker(path: &Path) -> Result<()> {
     const INITIALIZATION_POLL: Duration = Duration::from_millis(5);
     let deadline = Instant::now() + INITIALIZATION_WAIT;
     loop {
-        if validation::state_marker_metadata(path)?.is_none() {
-            let _ = marker::create_private_state_marker(path, policy::PRIVATE_LOCK_MARKER);
+        if validation::state_marker_metadata(path)?.is_none()
+            && let Err(error) =
+                marker::create_private_state_marker(path, policy::PRIVATE_LOCK_MARKER)
+            && validation::state_marker_metadata(path)?.is_none()
+        {
+            return Err(error);
         }
         match marker::read_private_state_marker(path)? {
             Some(content) if content.as_slice() == policy::PRIVATE_LOCK_MARKER => return Ok(()),

@@ -6,3 +6,13 @@ members = ["crates/acativa", "crates/acativa-sdk", "crates/acativa-wasm"]
 edition = "2024"
 rust-version = "1.95.0"
 license = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+panic_in_result_fn = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"

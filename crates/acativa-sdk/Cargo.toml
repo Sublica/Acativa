@@ -13,3 +13,6 @@ categories = ["data-structures", "rust-patterns"]
 serde_json = "1.0"
 thiserror = "2.0"
 wasmi = { version = "=2.0.3", default-features = false, features = ["stable", "std", "validate", "memory64", "auto-dispatch"] }
+
+[lints]
+workspace = true

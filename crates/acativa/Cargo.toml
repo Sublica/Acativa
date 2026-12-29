@@ -44,3 +44,6 @@ zip = { version = "9.0.3", default-features = false, features = ["deflate"], opt
 # Private-path hardening and no-follow archive extraction open descriptors and
 # apply modes directly; the fs/user feature set matches the source workspace.
 nix = { version = "0.27", default-features = false, features = ["fs", "user"], optional = true }
+
+[lints]
+workspace = true

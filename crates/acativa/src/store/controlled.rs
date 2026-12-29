@@ -40,7 +40,7 @@ impl DurableControlledStore {
                 "INSERT INTO workflow_graph_state(graph_id, graph_revision, barrier_active)
                  VALUES (?1, ?2, 0)
                  ON CONFLICT(graph_id) DO UPDATE SET graph_revision=excluded.graph_revision",
-                params![graph_id, revision as i64],
+                params![graph_id, sqlite_counter(revision)?],
             )?;
             Ok(())
         })
@@ -62,7 +62,7 @@ impl DurableControlledStore {
                  ) VALUES (?1, ?2, ?3, 1, 'ready', 0)
                  ON CONFLICT(graph_id, node_id)
                  DO UPDATE SET control_revision=excluded.control_revision",
-                params![graph_id, node_id, revision as i64],
+                params![graph_id, node_id, sqlite_counter(revision)?],
             )?;
             Ok(())
         })
@@ -143,7 +143,7 @@ impl DurableControlledStore {
                  ) VALUES (?1, ?2, 0, ?3, 'ready', 0)
                  ON CONFLICT(graph_id, node_id)
                  DO UPDATE SET generation=excluded.generation",
-                params![graph_id, target, generation as i64],
+                params![graph_id, target, sqlite_counter(generation)?],
             )?;
             Ok(())
         })
@@ -178,9 +178,21 @@ impl DurableControlledStore {
 /// An authorization or fence read that could not be evaluated is a storage
 /// failure, never a "false": an admission decided on a failed read would be a
 /// fail-open gate, so every lookup propagates as [`AdmissionConflict::Storage`].
-fn storage_conflict(error: anyhow::Error) -> AdmissionConflict {
+fn sqlite_counter(value: u64) -> Result<i64, AdmissionConflict> {
+    i64::try_from(value).map_err(|_| AdmissionConflict::Storage {
+        reason: "control integer out of range".into(),
+    })
+}
+
+fn read_counter(value: i64) -> Result<u64, AdmissionConflict> {
+    u64::try_from(value).map_err(|_| AdmissionConflict::Storage {
+        reason: "invalid control counter".into(),
+    })
+}
+
+fn storage_conflict(_error: anyhow::Error) -> AdmissionConflict {
     AdmissionConflict::Storage {
-        reason: error.to_string(),
+        reason: "control storage failed".into(),
     }
 }
 
@@ -195,7 +207,8 @@ impl ControlledStore for DurableControlledStore {
                         |row| row.get::<_, i64>(0),
                     )
                     .optional()?
-                    .map(|value| value.max(0) as u64))
+                    .map(u64::try_from)
+                    .transpose()?)
             })
             .map_err(storage_conflict)
     }
@@ -215,7 +228,8 @@ impl ControlledStore for DurableControlledStore {
                         |row| row.get::<_, i64>(0),
                     )
                     .optional()?
-                    .map(|value| value.max(0) as u64))
+                    .map(u64::try_from)
+                    .transpose()?)
             })
             .map_err(storage_conflict)
     }
@@ -301,7 +315,8 @@ impl ControlledStore for DurableControlledStore {
                         |row| row.get::<_, i64>(0),
                     )
                     .optional()?
-                    .map(|value| value.max(0) as u64))
+                    .map(u64::try_from)
+                    .transpose()?)
             })
             .map_err(storage_conflict)
     }
@@ -469,11 +484,11 @@ impl ControlledStore for DurableControlledStore {
                         stopped_scope,
                         invocation_settled,
                         pause_negotiating: pause_negotiating != 0,
-                        graph_revision: graph_revision.max(0) as u64,
-                        target_generation: target_generation.max(0) as u64,
+                        graph_revision: read_counter(graph_revision)?,
+                        target_generation: read_counter(target_generation)?,
                     },
                 )?;
-                receipt.graph_revision = graph_revision.max(0) as u64;
+                receipt.graph_revision = read_counter(graph_revision)?;
                 // The exclusive-control fence is a compare-and-swap, not a
                 // pre-txn read: the persisted revision is re-read under the write
                 // lock, so two proxies that both observed the same revision cannot
@@ -488,7 +503,7 @@ impl ControlledStore for DurableControlledStore {
                         )
                         .optional()?
                         .unwrap_or(0);
-                    let persisted = persisted.max(0) as u64;
+                    let persisted = read_counter(persisted)?;
                     if let Some(expected) = expected_control_revision
                         && expected != persisted
                     {
@@ -499,22 +514,34 @@ impl ControlledStore for DurableControlledStore {
                             reason: "competing exclusive control revision conflict".to_string(),
                         });
                     }
-                    receipt.control_revision = persisted + 1;
+                    receipt.control_revision =
+                        persisted
+                            .checked_add(1)
+                            .ok_or_else(|| AdmissionConflict::Storage {
+                                reason: "control revision overflow".into(),
+                            })?;
                 }
                 let next_sequence: i64 = transaction.query_row(
-                    "SELECT COALESCE(MAX(admitted_sequence), 0) + 1
+                    "SELECT COALESCE(MAX(admitted_sequence), 0)
                  FROM workflow_control_admissions",
                     [],
                     |row| row.get(0),
                 )?;
-                receipt.admitted_sequence = next_sequence.max(0) as u64;
+                let next_sequence =
+                    next_sequence
+                        .checked_add(1)
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| AdmissionConflict::Storage {
+                            reason: "sequence overflow".into(),
+                        })?;
+                receipt.admitted_sequence = read_counter(next_sequence)?;
                 transaction.execute(
                     "INSERT INTO workflow_control_admissions(
                    request_id, admitted_sequence, receipt_json, payload_digest
                  ) VALUES (?1, ?2, ?3, ?4)",
                     params![
                         receipt.request_id,
-                        receipt.admitted_sequence as i64,
+                        sqlite_counter(receipt.admitted_sequence)?,
                         serde_json::to_string(receipt)?,
                         payload_digest,
                     ],
@@ -523,7 +550,7 @@ impl ControlledStore for DurableControlledStore {
                     "INSERT INTO workflow_graph_state(graph_id, graph_revision, barrier_active)
                  VALUES (?1, ?2, 0)
                  ON CONFLICT(graph_id) DO NOTHING",
-                    params![receipt.graph_id, receipt.graph_revision as i64],
+                    params![receipt.graph_id, sqlite_counter(receipt.graph_revision)?],
                 )?;
                 if let Some(node) = receipt.target_node_id.as_deref() {
                     transaction.execute(
@@ -533,7 +560,11 @@ impl ControlledStore for DurableControlledStore {
                      ) VALUES (?1, ?2, ?3, 1, 'ready', 0)
                      ON CONFLICT(graph_id, node_id)
                      DO UPDATE SET control_revision=excluded.control_revision",
-                        params![receipt.graph_id, node, receipt.control_revision as i64],
+                        params![
+                            receipt.graph_id,
+                            node,
+                            sqlite_counter(receipt.control_revision)?
+                        ],
                     )?;
                 }
                 match &receipt.operation {
@@ -574,8 +605,8 @@ impl ControlledStore for DurableControlledStore {
                     QueueStoreError::Capacity(capacity) => {
                         AdmissionConflict::QueueCapacity(capacity)
                     }
-                    other => AdmissionConflict::Storage {
-                        reason: other.to_string(),
+                    _ => AdmissionConflict::Storage {
+                        reason: "queue storage failed".into(),
                     },
                 })?;
                 transaction.commit()?;
@@ -822,5 +853,143 @@ mod tests {
             ));
         }
         let _ = fs::remove_dir_all(root);
+    }
+    #[test]
+    fn storage_conflicts_hide_private_details() {
+        let error = storage_conflict(anyhow::anyhow!("synthetic-private-detail"));
+        assert!(!format!("{error:?} {error}").contains("synthetic-private-detail"));
+    }
+    #[test]
+    fn max_u64_revisions_and_generations_are_rejected_instead_of_wrapping() {
+        let store = StrategyStore::open_in_memory().unwrap();
+        let controlled = DurableControlledStore::from_store(store);
+        assert!(controlled.set_graph_revision("g", u64::MAX).is_err());
+        assert!(
+            controlled
+                .set_node_control_revision("g", "n", u64::MAX)
+                .is_err()
+        );
+        assert!(
+            controlled
+                .set_target_generation("g", "n", u64::MAX)
+                .is_err()
+        );
+    }
+    #[test]
+    fn negative_persisted_revisions_and_generations_fail_closed() {
+        let store = StrategyStore::open_in_memory().unwrap();
+        store
+            .with_connection(|connection| {
+                connection.execute(
+                    "INSERT INTO workflow_graph_state(graph_id, graph_revision, barrier_active)
+                 VALUES ('g', -1, 0)",
+                    [],
+                )?;
+                connection.execute(
+                    "INSERT INTO workflow_node_state(
+                   graph_id, node_id, control_revision, generation, lifecycle_state,
+                   pause_negotiating
+                 ) VALUES ('g', 'n', -1, -1, 'ready', 0)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let mut controlled = DurableControlledStore::from_store(store);
+        assert!(matches!(
+            controlled.get_graph_revision("g"),
+            Err(AdmissionConflict::Storage { ref reason, .. })
+                if reason == "control storage failed"
+        ));
+        assert!(matches!(
+            controlled.get_node_control_revision("g", "n"),
+            Err(AdmissionConflict::Storage { ref reason, .. })
+                if reason == "control storage failed"
+        ));
+        assert!(matches!(
+            controlled.get_target_generation("g", "n"),
+            Err(AdmissionConflict::Storage { ref reason, .. })
+                if reason == "control storage failed"
+        ));
+        let mut receipt = AdmissionReceipt {
+            admitted_sequence: 0,
+            request_id: "req-neg".into(),
+            graph_id: "g".into(),
+            target_node_id: Some("n".into()),
+            author_principal_id: "p".into(),
+            admitted_at_unix_ms: 1,
+            operation: ControlOperation::Steer {
+                invocation_id: "inv-1".into(),
+                instruction: String::new(),
+                follow_up: false,
+            },
+            graph_revision: 0,
+            control_revision: 0,
+            is_replay: false,
+        };
+        let err = controlled
+            .record_admission(
+                &mut receipt,
+                "digest".into(),
+                Some(0),
+                &AdmissionFences::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            AdmissionConflict::Storage { ref reason, .. }
+                if reason == "invalid control counter"
+        ));
+    }
+    #[test]
+    fn in_memory_admission_rejects_revision_and_sequence_overflow() {
+        let mut store = crate::control::InMemoryControlledStore::new();
+        store.set_node_control_revision("g", "n", u64::MAX);
+        let mut receipt = AdmissionReceipt {
+            admitted_sequence: 0,
+            request_id: "req-overflow".into(),
+            graph_id: "g".into(),
+            target_node_id: Some("n".into()),
+            author_principal_id: "p".into(),
+            admitted_at_unix_ms: 1,
+            operation: ControlOperation::Steer {
+                invocation_id: "inv-1".into(),
+                instruction: String::new(),
+                follow_up: false,
+            },
+            graph_revision: 1,
+            control_revision: 0,
+            is_replay: false,
+        };
+        let err = store
+            .record_admission(
+                &mut receipt,
+                "digest".into(),
+                Some(u64::MAX),
+                &AdmissionFences::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            AdmissionConflict::Storage { ref reason, .. }
+                if reason == "control revision overflow"
+        ));
+        assert_eq!(store.next_sequence, 1);
+
+        let mut seq_store = crate::control::InMemoryControlledStore::new();
+        seq_store.next_sequence = u64::MAX;
+        let err = seq_store
+            .record_admission(
+                &mut receipt,
+                "digest-seq".into(),
+                None,
+                &AdmissionFences::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            AdmissionConflict::Storage { ref reason, .. }
+                if reason == "sequence overflow"
+        ));
     }
 }

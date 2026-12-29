@@ -193,21 +193,29 @@ mod abi {
         STATE.with(|state| f(&mut state.borrow_mut()))
     }
 
+    // SAFETY: this module is the sole exporter of this symbol in the Wasm ABI.
+    #[allow(unsafe_code)]
     #[unsafe(no_mangle)]
     pub extern "C" fn sb_abi_version() -> u32 {
         1
     }
 
+    // SAFETY: this module is the sole exporter of this symbol in the Wasm ABI.
+    #[allow(unsafe_code)]
     #[unsafe(no_mangle)]
     pub extern "C" fn sb_alloc(len: u32) -> u32 {
         with(|state| alloc_impl(state, len))
     }
 
+    // SAFETY: this module is the sole exporter of this symbol in the Wasm ABI.
+    #[allow(unsafe_code)]
     #[unsafe(no_mangle)]
     pub extern "C" fn sb_call(ptr: u32, len: u32) -> u64 {
         with(|state| call_impl(state, ptr, len))
     }
 
+    // SAFETY: this module is the sole exporter of this symbol in the Wasm ABI.
+    #[allow(unsafe_code)]
     #[unsafe(no_mangle)]
     pub extern "C" fn sb_release(ptr: u32) {
         with(|state| release_impl(state, ptr))
