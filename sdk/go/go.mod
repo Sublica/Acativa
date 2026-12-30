@@ -1,4 +1,4 @@
-module github.com/Unka-Malloc/Acativa/sdk/go
+module github.com/Sublica/Acativa/sdk/go
 
 go 1.25.0
 

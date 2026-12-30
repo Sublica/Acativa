@@ -77,7 +77,7 @@ responses; they are not durable operation identities.
 Each response is one JSON line, flushed before the next request is read:
 
 ```json
-{"protocol":"acativa.runtime.v1","id":1,"result":{"protocol":"acativa.runtime.v1","version":"0.3.0","workflowSchema":"acativa.workflow.v1","projectionSchema":"acativa.strategy-state.v1","operations":["describe","admit","snapshot","lookup","definition","claim","event","complete","receipt","authorize","renew","recover","prune"]}}
+{"protocol":"acativa.runtime.v1","id":1,"result":{"protocol":"acativa.runtime.v1","version":"0.4.0","workflowSchema":"acativa.workflow.v1","projectionSchema":"acativa.strategy-state.v1","operations":["describe","admit","snapshot","lookup","definition","claim","event","complete","receipt","authorize","renew","recover","prune"]}}
 ```
 
 A response has exactly one of `result` and `error`. A successful `null` result

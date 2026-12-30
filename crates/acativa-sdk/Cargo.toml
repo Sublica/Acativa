@@ -4,6 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Rust host SDK embedding the Acativa WebAssembly decision kernel through wasmi"
 documentation = "https://docs.rs/acativa-sdk"
 keywords = ["wasm", "multi-agent", "state-machine", "collaboration", "sdk"]

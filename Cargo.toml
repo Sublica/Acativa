@@ -6,6 +6,7 @@ members = ["crates/acativa", "crates/acativa-sdk", "crates/acativa-wasm"]
 edition = "2024"
 rust-version = "1.95.0"
 license = "Apache-2.0"
+repository = "https://github.com/Sublica/Acativa"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

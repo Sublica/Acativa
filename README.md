@@ -115,7 +115,7 @@ Two companion crates package that surface for embedding:
   `claim`, `recover`, `settle` only) plus a small `sb_*` buffer ABI.
 - `acativa-sdk` — a Rust host library (`Kernel::new`/`invoke`/`call`) that
   embeds the artifact with `wasmi`. A Go host SDK lives under `sdk/go`
-  (`github.com/Unka-Malloc/Acativa/sdk/go`, built on `wazero`).
+  (`github.com/Sublica/Acativa/sdk/go`, built on `wazero`).
 
 The kernel performs no I/O of its own and has no WASI imports: the host
 reads the `.wasm` bytes once, instantiates it, and passes one JSON request

@@ -1,9 +1,10 @@
 [package]
 name = "acativa"
-version = "0.3.0"
+version = "0.4.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Multi-Agent Collaboration Strategy Compiler — generic runtime, state machine and durable strategy store"
 readme = "README.md"
 documentation = "https://docs.rs/acativa"

@@ -43,8 +43,8 @@ explicit existing database and host schema identities; it never migrates a
 database or executes an effect. The parent dispatches effects and submits
 their outcomes with opaque durable receipts.
 
-See the [documentation index](https://github.com/Unka-Malloc/Acativa/blob/main/docs/README.md) and
-[runtime API reference](https://github.com/Unka-Malloc/Acativa/blob/main/docs/runtime-service.md) for the wire contract,
+See the [documentation index](https://github.com/Sublica/Acativa/blob/main/docs/README.md) and
+[runtime API reference](https://github.com/Sublica/Acativa/blob/main/docs/runtime-service.md) for the wire contract,
 database ownership and restart behavior. In the repository, run
 `cargo run -p acativa --bin acativa -- --help`.
 

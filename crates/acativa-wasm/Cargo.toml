@@ -4,6 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Pure Acativa decision kernel for dispatch/claim/recover/settle, compiled to WebAssembly"
 publish = false
 # The golden replay reads the repository-level contract fixture, so it can
@@ -14,7 +15,7 @@ exclude = ["tests/golden_vectors.rs"]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-acativa = { path = "../acativa", version = "0.3.0", default-features = false }
+acativa = { path = "../acativa", version = "0.4.0", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
