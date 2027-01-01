@@ -1,6 +1,6 @@
 [package]
 name = "acativa-sdk"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -13,7 +13,7 @@ categories = ["data-structures", "rust-patterns"]
 [dependencies]
 serde_json = "1.0"
 thiserror = "2.0"
-wasmi = { version = "=2.0.3", default-features = false, features = ["stable", "std", "validate", "memory64", "auto-dispatch"] }
+wasmi = { version = "~2.0.6", default-features = false, features = ["stable", "std", "validate", "memory64", "auto-dispatch"] }
 
 [lints]
 workspace = true

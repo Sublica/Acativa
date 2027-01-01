@@ -130,7 +130,11 @@ sh scripts/package-sdk.sh
 
 This produces the kernel artifact at
 `target/wasm32-unknown-unknown/release/acativa_wasm.wasm` and the host SDK
-crate at `target/package/acativa-sdk-0.1.0.crate`.
+crate at `target/package/acativa-sdk-0.1.1.crate`.
+
+Use `acativa-sdk = "0.1.1"` for new Rust integrations. Version 0.1.0
+pinned the withdrawn `wasmi` 2.0.0 release. If your project already has
+a lockfile, allow 0.1.1 in the manifest and run `cargo update -p acativa-sdk`.
 
 Rust host:
 
